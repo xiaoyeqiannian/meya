@@ -8,7 +8,19 @@ output_dir="$project_dir/dist"
 scripts_dir="$project_dir/installer"
 helper="$project_dir/.build/register-input-method"
 
+needs_rebuild=false
 if [[ ! -d "$app_dir" ]]; then
+  needs_rebuild=true
+elif ! /usr/bin/codesign --verify --deep --strict "$app_dir" >/dev/null 2>&1; then
+  needs_rebuild=true
+elif /usr/bin/codesign -dvvv "$app_dir" 2>&1 | grep -q 'Signature=adhoc'; then
+  needs_rebuild=true
+elif [[ "$app_dir/Contents/MacOS/Meya" -ot "$project_dir/app/LocalVoiceInput.swift" ||
+        "$app_dir/Contents/MacOS/Meya" -ot "$project_dir/app/Info.plist" ||
+        "$app_dir/Contents/MacOS/Meya" -ot "$project_dir/build_app.sh" ]]; then
+  needs_rebuild=true
+fi
+if [[ "$needs_rebuild" == true ]]; then
   "$project_dir/build_app.sh"
 fi
 if [[ ! -x "$helper" ]]; then
@@ -17,6 +29,11 @@ if [[ ! -x "$helper" ]]; then
     -o "$helper" \
     -module-cache-path "$project_dir/.cache/swift-app-modules" \
     -framework Carbon
+fi
+/usr/bin/codesign --verify --deep --strict "$app_dir"
+if /usr/bin/codesign -dvvv "$app_dir" 2>&1 | grep -q 'Signature=adhoc'; then
+  echo "打包中止：应用仍是临时签名，无法稳定复用系统权限。" >&2
+  exit 1
 fi
 
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_dir/Contents/Info.plist")"

@@ -57,25 +57,27 @@ private enum WaveFile {
 
 private final class AudioCapture {
     private let engine = AVAudioEngine()
-    private let lock = NSLock()
+    private let sampleQueue = DispatchQueue(label: "LocalVoiceInput.AudioCapture.samples")
+    private let callbackStateLock = NSLock()
+    private let callbackGroup = DispatchGroup()
     private var converter: AVAudioConverter?
     private var recordedSamples: [Float] = []
     private var tapInstalled = false
+    private var acceptingSamples = false
 
     var onLevels: (([Float]) -> Void)?
     var onSamples: (([Float]) -> Void)?
 
     var sampleCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return recordedSamples.count
+        sampleQueue.sync { recordedSamples.count }
     }
 
     func start() throws {
         stopEngineOnly()
-        lock.lock()
-        recordedSamples.removeAll(keepingCapacity: true)
-        lock.unlock()
+        sampleQueue.sync { recordedSamples.removeAll(keepingCapacity: true) }
+        callbackStateLock.lock()
+        acceptingSamples = true
+        callbackStateLock.unlock()
 
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
@@ -105,21 +107,27 @@ private final class AudioCapture {
     }
 
     func snapshot() -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recordedSamples
+        sampleQueue.sync { recordedSamples }
     }
 
     func snapshotWindow(from startSeconds: Double, sampleRate: Double = 16_000) -> [Float] {
         let startIndex = max(0, Int((startSeconds * sampleRate).rounded()))
-        lock.lock()
-        defer { lock.unlock() }
-        guard startIndex < recordedSamples.count else { return [] }
-        return Array(recordedSamples[startIndex...])
+        return sampleQueue.sync {
+            guard startIndex < recordedSamples.count else { return [] }
+            return Array(recordedSamples[startIndex...])
+        }
     }
 
     func stop() -> [Float] {
+        callbackStateLock.lock()
+        acceptingSamples = false
+        callbackStateLock.unlock()
         stopEngineOnly()
+        callbackGroup.wait()
+        // AVAudioEngine can already have entered the tap callback when the
+        // input node is stopped. Drain the serial sample queue before taking
+        // the final snapshot so the tail of the utterance reaches final ASR.
+        sampleQueue.sync {}
         return snapshot()
     }
 
@@ -135,6 +143,15 @@ private final class AudioCapture {
     }
 
     private func consume(_ inputBuffer: AVAudioPCMBuffer, outputFormat: AVAudioFormat) {
+        callbackStateLock.lock()
+        guard acceptingSamples else {
+            callbackStateLock.unlock()
+            return
+        }
+        callbackGroup.enter()
+        callbackStateLock.unlock()
+        defer { callbackGroup.leave() }
+
         guard let converter else { return }
         let ratio = outputFormat.sampleRate / inputBuffer.format.sampleRate
         let capacity = max(1, AVAudioFrameCount(Double(inputBuffer.frameLength) * ratio) + 8)
@@ -168,9 +185,9 @@ private final class AudioCapture {
         DispatchQueue.main.async {
             levelCallback?(levels)
         }
-        lock.lock()
-        recordedSamples.append(contentsOf: values)
-        lock.unlock()
+        sampleQueue.sync {
+            recordedSamples.append(contentsOf: values)
+        }
     }
 
     private func makeMeterLevels(from samples: [Float], barCount: Int) -> [Float] {
@@ -2859,7 +2876,8 @@ private enum TextInserter {
         // contenteditable composer discards the mutation during a React
         // render. Prefer the keyboard path for this host so a success code
         // cannot hide a no-op insertion.
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex",
+        if let bundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+           bundleIdentifier == "com.openai.codex" || bundleIdentifier == "com.kimi.code.desktop",
            postUnicode(text) {
             return true
         }
@@ -2871,7 +2889,8 @@ private enum TextInserter {
         // exposed but reject writes while the composer is re-rendering. Its
         // focused editor still accepts trusted Unicode keyboard events, so
         // use that targeted fallback before the clipboard path.
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex",
+        if let bundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+           bundleIdentifier == "com.openai.codex" || bundleIdentifier == "com.kimi.code.desktop",
            postUnicode(text) {
             return true
         }
@@ -3051,6 +3070,7 @@ private final class LiveDraftInserter {
     // editing path and remain safe because every update validates the captured
     // frontmost application and owned range first.
     private static let unicodeEventApplications: Set<String> = [
+        "com.kimi.code.desktop",
         "com.apple.Safari",
         "com.google.Chrome",
         "com.google.Chrome.canary",
@@ -3283,6 +3303,22 @@ private final class LiveDraftInserter {
     @discardableResult
     func cancel() -> Bool {
         if !usesAccessibilityRange {
+            // If no live hypothesis was inserted, the original selection can
+            // still be active when final ASR fails or returns silence. Collapse
+            // that selection before abandoning the transaction so a failed
+            // voice attempt never leaves the host editor fully selected.
+            if lastDraft.isEmpty,
+               selectionIsKnown,
+               let target,
+               targetStillFocused(target) {
+                let caret = CFRange(
+                    location: originalRange.location + originalText.utf16.count,
+                    length: 0
+                )
+                _ = setSelectedRange(caret, on: target)
+                reset()
+                return true
+            }
             guard isReady, replaceUsingKeyboard(with: originalText, finish: true) else {
                 reset()
                 return false
@@ -3832,6 +3868,32 @@ private enum LivePreview {
     static let firstPartialDelay = 0.15
 }
 
+private enum MicrophoneAuthorization {
+    static func status() -> AVAuthorizationStatus {
+        if #available(macOS 14.0, *) {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted:
+                return .authorized
+            case .denied:
+                return .denied
+            case .undetermined:
+                return .notDetermined
+            @unknown default:
+                return .restricted
+            }
+        }
+        return AVCaptureDevice.authorizationStatus(for: .audio)
+    }
+
+    static func request(completion: @escaping (Bool) -> Void) {
+        if #available(macOS 14.0, *) {
+            AVAudioApplication.requestRecordPermission(completionHandler: completion)
+        } else {
+            AVCaptureDevice.requestAccess(for: .audio, completionHandler: completion)
+        }
+    }
+}
+
 private enum RollingWindow {
     static let sampleRate = 16_000.0
     static let windowSeconds = 6.0
@@ -3881,6 +3943,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var previewModelName = ""
     private var finalModelName = ""
     private var lastPermissionErrorAt: Date?
+    private var microphonePermissionRequestInFlight = false
+    private var microphonePermissionWaiters: [(Bool) -> Void] = []
     private var activeSession = UUID()
     private static let functionHardwareKeyCode: Int64 = 63
     private var functionKeyEventTap: CFMachPort?
@@ -4043,7 +4107,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func showPermissionDiagnostics() {
-        let microphoneStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let microphoneStatus = MicrophoneAuthorization.status()
         let hasMicrophone = microphoneStatus == .authorized
         let hasInputMonitoring = CGPreflightListenEventAccess()
         let hasAccessibility = AXIsProcessTrusted()
@@ -4051,17 +4115,32 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
         let mark: (Bool) -> String = { $0 ? "✓ 已允许" : "✕ 未允许" }
+        let microphoneState: String
+        switch microphoneStatus {
+        case .authorized:
+            microphoneState = "已允许"
+        case .notDetermined:
+            microphoneState = "尚未询问"
+        case .denied:
+            microphoneState = "已拒绝"
+        case .restricted:
+            microphoneState = "受系统限制"
+        @unknown default:
+            microphoneState = "未知"
+        }
 
         let alert = NSAlert()
         alert.alertStyle = hasMicrophone && hasInputMonitoring && hasAccessibility ? .informational : .warning
         alert.messageText = "麦芽权限与诊断"
         alert.informativeText = """
-        麦克风：\(mark(hasMicrophone))
+        麦克风：\(mark(hasMicrophone))（\(microphoneState)）
         输入监控：\(mark(hasInputMonitoring))
         辅助功能：\(mark(hasAccessibility))
         Fn 监听：\(tapEnabled ? "✓ 已就绪" : "○ 备用监听/等待权限")
 
         版本：v\(version)（构建 \(build)）
+        应用身份：\(Bundle.main.bundleIdentifier ?? "未知")
+        应用路径：\(Bundle.main.bundlePath)
         授权变化会自动检测，无需重启麦芽。
         """
         alert.addButton(withTitle: "麦克风设置")
@@ -4079,8 +4158,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func openMicrophonePermissionSettings() {
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        if MicrophoneAuthorization.status() == .notDetermined {
+            requestMicrophoneAccess { [weak self] granted in
+                guard !granted else { return }
+                self?.showPermissionError("请在“系统设置 → 隐私与安全性 → 麦克风”中允许麦芽 Meya。")
+            }
             return
         }
         if let microphoneURL = URL(
@@ -4104,15 +4186,37 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func requestMicrophonePermissionOnLaunch() {
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else { return }
+        guard MicrophoneAuthorization.status() == .notDetermined else { return }
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
+            self?.requestMicrophoneAccess { [weak self] granted in
                 guard !granted else { return }
+                self?.showPermissionError("请在“系统设置 → 隐私与安全性 → 麦克风”中允许麦芽 Meya。")
+            }
+        }
+    }
+
+    private func requestMicrophoneAccess(completion: @escaping (Bool) -> Void) {
+        switch MicrophoneAuthorization.status() {
+        case .authorized:
+            completion(true)
+        case .denied, .restricted:
+            completion(false)
+        case .notDetermined:
+            microphonePermissionWaiters.append(completion)
+            guard !microphonePermissionRequestInFlight else { return }
+            microphonePermissionRequestInFlight = true
+            MicrophoneAuthorization.request { [weak self] granted in
                 DispatchQueue.main.async {
-                    self?.showPermissionError("请在“系统设置 → 隐私与安全性 → 麦克风”中允许麦芽 Meya。")
+                    guard let self else { return }
+                    self.microphonePermissionRequestInFlight = false
+                    let waiters = self.microphonePermissionWaiters
+                    self.microphonePermissionWaiters.removeAll(keepingCapacity: true)
+                    waiters.forEach { $0(granted) }
                 }
             }
+        @unknown default:
+            completion(false)
         }
     }
 
@@ -4258,7 +4362,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         var payload: [String: Any] = [
             "state": state,
             "bundleVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
+            "bundleIdentifier": Bundle.main.bundleIdentifier ?? "unknown",
             "bundlePath": Bundle.main.bundlePath,
+            "microphoneAuthorization": microphoneAuthorizationLabel(),
             "updatedAt": ISO8601DateFormatter().string(from: Date()),
         ]
         if let inputMonitoring { payload["inputMonitoring"] = inputMonitoring }
@@ -4271,6 +4377,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             try data.write(to: file, options: .atomic)
         } catch {
             NSLog("无法写入 Fn 自检状态：%@", error.localizedDescription)
+        }
+    }
+
+    private func microphoneAuthorizationLabel() -> String {
+        switch MicrophoneAuthorization.status() {
+        case .authorized:
+            return "authorized"
+        case .notDetermined:
+            return "notDetermined"
+        case .denied:
+            return "denied"
+        case .restricted:
+            return "restricted"
+        @unknown default:
+            return "unknown"
         }
     }
 
@@ -4378,23 +4499,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func requestMicrophoneAndStart() {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            guard isFunctionKeyDown else { return }
-            startRecording()
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                DispatchQueue.main.async {
-                    if granted {
-                        guard self?.isFunctionKeyDown == true else { return }
-                        self?.startRecording()
-                    } else {
-                        self?.showPermissionError("请在“系统设置 → 隐私与安全性 → 麦克风”中允许麦芽 Meya。")
-                    }
-                }
+        requestMicrophoneAccess { [weak self] granted in
+            guard let self else { return }
+            if granted {
+                guard self.isFunctionKeyDown else { return }
+                self.startRecording()
+            } else {
+                self.showPermissionError("请在“系统设置 → 隐私与安全性 → 麦克风”中允许麦芽 Meya。")
             }
-        default:
-            showPermissionError("请在“系统设置 → 隐私与安全性 → 麦克风”中允许麦芽 Meya。")
         }
     }
 

@@ -13,7 +13,19 @@ agent_label="com.dp.inputmethod.LocalVoiceInput.agent"
 backup_root="$HOME/Library/Application Support/Meya/app-backups"
 tcc_marker="$HOME/Library/Application Support/Meya/tcc-identity-v2"
 
+needs_rebuild=false
 if [[ ! -d "$source_app" ]]; then
+  needs_rebuild=true
+elif ! codesign --verify --deep --strict "$source_app" >/dev/null 2>&1; then
+  needs_rebuild=true
+elif codesign -dvvv "$source_app" 2>&1 | grep -q 'Signature=adhoc'; then
+  needs_rebuild=true
+elif [[ "$source_app/Contents/MacOS/Meya" -ot "$project_dir/app/LocalVoiceInput.swift" ||
+        "$source_app/Contents/MacOS/Meya" -ot "$project_dir/app/Info.plist" ||
+        "$source_app/Contents/MacOS/Meya" -ot "$project_dir/build_app.sh" ]]; then
+  needs_rebuild=true
+fi
+if [[ "$needs_rebuild" == true ]]; then
   "$project_dir/build_app.sh"
 fi
 if [[ ! -e "$project_dir/models" && -d "${project_dir:h}/local-asr-demo/models" ]]; then
@@ -45,6 +57,10 @@ if [[ -d "$legacy_app" ]]; then
 fi
 ditto "$source_app" "$target_app"
 codesign --verify --deep --strict "$target_app"
+if codesign -dvvv "$target_app" 2>&1 | grep -q 'Signature=adhoc'; then
+  echo "安装中止：应用仍是临时签名，无法稳定复用系统权限。" >&2
+  exit 1
+fi
 "$project_dir/.build/register-input-method" "$target_app" --voice-only
 
 mkdir -p "$agent_dir"

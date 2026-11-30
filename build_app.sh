@@ -3,14 +3,18 @@ set -euo pipefail
 
 project_dir="${0:A:h}"
 build_dir="$project_dir/.build"
-app_dir="$project_dir/麦芽 Meya.app"
+output_app_dir="$project_dir/麦芽 Meya.app"
+staging_app_dir="$build_dir/Meya.app.staging"
+app_dir="$staging_app_dir"
 module_cache="$project_dir/.cache/swift-app-modules"
 
 mkdir -p "$build_dir" "$module_cache"
 
-if [[ -d "$app_dir" ]]; then
-  rm -rf "$app_dir"
-fi
+rm -rf "$staging_app_dir"
+cleanup_staging() {
+  rm -rf "$staging_app_dir"
+}
+trap cleanup_staging EXIT
 
 xcrun swiftc \
   "$project_dir/app/MeyaFramedProtocol.swift" \
@@ -74,37 +78,112 @@ cp "$project_dir/app/zh_CN.lproj/InfoPlist.strings" "$app_dir/Contents/Resources
 chmod +x "$app_dir/Contents/MacOS/Meya"
 chmod +x "$app_dir/Contents/Helpers/register-input-method"
 # 不用 hardened runtime，也不用默认的 anchor apple generic。
-# 否则 tccd 会把授权绑在某次构建的签名上，重装后设置页仍显示已勾选，
-# 进程却一直 Failed to match existing code requirement。
+# TCC 按代码签名要求保存授权。临时签名的 cdhash 会随每次编译变化，
+# 设置页可能仍显示已勾选，但新进程会被 tccd 当成另一个应用。
 local_signing_keychain_v2="$HOME/Library/Keychains/MeyaSigningV2.keychain-db"
 legacy_signing_keychain="$HOME/Library/Keychains/MeyaLocalSigning.keychain-db"
+stable_signing_keychain="$HOME/Library/Keychains/MeyaSigningStable.keychain-db"
+stable_signing_keychain_passphrase="${MEYA_SIGNING_KEYCHAIN_PASSWORD:-}"
+stable_signing_name="Meya Local Code Signing Stable"
 codesign_keychain=()
 certificate_keychain=()
 codesign_identity=""
+using_generated_stable_identity=false
+
+find_codesign_identity() {
+  local keychain="$1"
+  local name="$2"
+  security find-identity -v -p codesigning "$keychain" 2>/dev/null \
+    | awk -F'"' -v wanted="$name" '$2 == wanted {print $1}' \
+    | awk '{print $NF; exit}'
+}
+
+create_stable_signing_identity() {
+  local keychain="$1"
+  local password="$2"
+  local name="$3"
+  local temp_dir
+  local private_key
+  local certificate
+  local bundle
+
+  if [[ ! -f "$keychain" ]]; then
+    security create-keychain -p "$password" "$keychain"
+  fi
+  security unlock-keychain -p "$password" "$keychain"
+  security set-keychain-settings -lut 21600 "$keychain" >/dev/null 2>&1 || true
+
+  temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/meya-signing.XXXXXX")"
+  private_key="$temp_dir/meya-signing.key"
+  certificate="$temp_dir/meya-signing.crt"
+  bundle="$temp_dir/meya-signing.p12"
+  trap 'rm -rf "$temp_dir"' RETURN
+
+  /usr/bin/openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 \
+    -days 3650 \
+    -subj "/CN=$name/OU=$name" \
+    -addext "basicConstraints=critical,CA:false" \
+    -addext "keyUsage=digitalSignature" \
+    -addext "extendedKeyUsage=codeSigning" \
+    -keyout "$private_key" \
+    -out "$certificate" >/dev/null 2>&1
+  /usr/bin/openssl pkcs12 -export \
+    -inkey "$private_key" \
+    -in "$certificate" \
+    -out "$bundle" \
+    -passout "pass:$password" \
+    -name "$name" >/dev/null 2>&1
+  security import "$bundle" -k "$keychain" -P "$password" -T /usr/bin/codesign >/dev/null
+  security set-key-partition-list \
+    -S apple-tool:,apple:,codesign: \
+    -s -k "$password" "$keychain" >/dev/null 2>&1 || true
+  trap - RETURN
+  rm -rf "$temp_dir"
+}
+
+select_keychain_identity() {
+  local keychain="$1"
+  local name="$2"
+  local identity
+  identity="$(find_codesign_identity "$keychain" "$name")"
+  if [[ -n "$identity" ]]; then
+    codesign_identity="$identity"
+    codesign_keychain=(--keychain "$keychain")
+    certificate_keychain=("$keychain")
+    return 0
+  fi
+  return 1
+}
+
 if [[ -f "$local_signing_keychain_v2" ]]; then
   if security unlock-keychain -p '' "$local_signing_keychain_v2" 2>/dev/null; then
-    codesign_identity="$(security find-identity -v -p codesigning "$local_signing_keychain_v2" 2>/dev/null | awk '/Meya Local Code Signing V2/{print $2; exit}')"
-    if [[ -n "$codesign_identity" ]]; then
-      codesign_keychain=(--keychain "$local_signing_keychain_v2")
-      certificate_keychain=("$local_signing_keychain_v2")
-    fi
+    select_keychain_identity "$local_signing_keychain_v2" "Meya Local Code Signing V2" || true
   else
-    echo "MeyaSigningV2 钥匙串不可用，改用临时签名。" >&2
+    echo "MeyaSigningV2 钥匙串不可用，改用其他持久签名身份。" >&2
   fi
 fi
 if [[ -z "$codesign_identity" ]]; then
   codesign_identity="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/{print $2; exit}')"
 fi
 if [[ -z "$codesign_identity" && -f "$legacy_signing_keychain" ]]; then
-  codesign_identity="$(security find-identity -v -p codesigning "$legacy_signing_keychain" 2>/dev/null | awk '/Meya Local Code Signing/{print $2; exit}')"
-  if [[ -n "$codesign_identity" ]]; then
-    codesign_keychain=(--keychain "$legacy_signing_keychain")
-    certificate_keychain=("$legacy_signing_keychain")
+  select_keychain_identity "$legacy_signing_keychain" "Meya Local Code Signing" || true
+fi
+if [[ -z "$codesign_identity" ]]; then
+  if ! select_keychain_identity "$stable_signing_keychain" "$stable_signing_name" 2>/dev/null; then
+    echo "未找到可复用的签名身份，正在创建麦芽的持久本地签名身份。" >&2
+    create_stable_signing_identity \
+      "$stable_signing_keychain" \
+      "$stable_signing_keychain_passphrase" \
+      "$stable_signing_name"
+  fi
+  if select_keychain_identity "$stable_signing_keychain" "$stable_signing_name"; then
+    using_generated_stable_identity=true
+  else
+    echo "无法取得麦芽的持久签名身份；拒绝使用临时签名，因为它会让麦克风、辅助功能和输入监控权限在重装后失效。" >&2
+    exit 1
   fi
 fi
 signed_req_file="$build_dir/meya-signed.req"
-adhoc_req_file="$build_dir/meya-adhoc.req"
-printf '%s\n' 'designated => identifier "com.dp.inputmethod.LocalVoiceInput"' > "$adhoc_req_file"
 sign_nested() {
   local identity="$1"
   codesign "${codesign_keychain[@]}" --force --sign "$identity" "$app_dir/Contents/Helpers/register-input-method"
@@ -138,6 +217,9 @@ if [[ -n "$codesign_identity" ]]; then
       | openssl x509 -noout -subject -nameopt RFC2253 2>/dev/null \
       | awk -F'OU=' 'NF > 1 {split($2, value, ","); print value[1]; exit}')"
   fi
+  if [[ "$using_generated_stable_identity" == true ]]; then
+    certificate_ou="Meya Local Code Signing Stable"
+  fi
   if [[ -n "$certificate_ou" && ${#certificate_ou} -le 64 ]]; then
     printf 'designated => identifier "com.dp.inputmethod.LocalVoiceInput" and certificate leaf[subject.OU] = "%s"\n' \
       "$certificate_ou" > "$signed_req_file"
@@ -154,13 +236,14 @@ if [[ -n "$codesign_identity" ]]; then
     exit 1
   fi
 else
-  sign_nested "-"
-  codesign --force \
-    --entitlements "$project_dir/app/LocalVoiceInput.entitlements" \
-    --requirements "$adhoc_req_file" \
-    --sign - "$app_dir"
+  echo "签名身份初始化失败；未生成应用。" >&2
+  exit 1
 fi
 codesign --verify --deep --strict "$app_dir"
+rm -rf "$output_app_dir"
+mv "$staging_app_dir" "$output_app_dir"
+app_dir="$output_app_dir"
+echo "签名身份: $codesign_identity"
 echo "签名要求: $(codesign -d -r- "$app_dir" 2>&1 | awk '/designated/{print}')"
 
 echo "已构建: $app_dir"
